@@ -24,7 +24,7 @@ use crate::{
 	FitOrFill,
 	converter::{ConvertedImage, MaybeTransferred},
 	kitty::{KittyDisplay, KittyReadyToDisplay},
-	renderer::{RenderError, fill_default},
+	renderer::{Fatality, RenderError, fill_default},
 	skip::Skip
 };
 
@@ -740,7 +740,8 @@ impl Tui {
 					}
 					KeyCode::Char(c)
 						if let BottomMessage::Input(InputCommand::GoToPage(_)) =
-							self.bottom_msg && matches!(c, 'g' if self.is_kitty) =>
+							self.bottom_msg
+							&& matches!(c, 'g' if self.is_kitty) =>
 					{
 						self.set_msg(MessageSetting::Pop);
 						self.update_zoom(Zoom::pan_bottom)
@@ -988,12 +989,24 @@ impl Tui {
 		Some(InputAction::Redraw)
 	}
 
-	pub fn show_error(&mut self, err: RenderError) {
-		self.set_msg(MessageSetting::Some(BottomMessage::Error(match err {
+	pub fn show_error(&mut self, err: RenderError) -> Result<(), String> {
+		let msg = match err {
 			RenderError::Notify(e) => format!("Auto-reload failed: {e}"),
-			RenderError::Doc(e) => format!("Couldn't process document: {e}"),
+			RenderError::Doc {
+				source,
+				fatality: Fatality::Fatal
+			} => {
+				return Err(format!("Couldn't process document: {source}"));
+			}
+			RenderError::Doc {
+				source,
+				fatality: Fatality::NonFatal
+			} => format!("Couldn't process document: {source}"),
 			RenderError::Converting(e) => format!("Couldn't convert page after rendering: {e}")
-		})));
+		};
+
+		self.set_msg(MessageSetting::Some(BottomMessage::Error(msg)));
+		Ok(())
 	}
 
 	fn set_page(&mut self, page: usize) {
@@ -1127,7 +1140,7 @@ H, J, K, L (when zoomed in):
 0/$ (when on fill-screen):
     Scroll to left/right side of page
 r:
-		Rotate by 90 degrees
+    Rotate by 90 degrees
 ";
 
 pub enum InputAction {

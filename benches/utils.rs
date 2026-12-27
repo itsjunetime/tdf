@@ -10,7 +10,9 @@ use ratatui_image::{
 };
 use tdf::{
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
-	renderer::{RenderError, RenderInfo, RenderNotif, fill_default, start_rendering}
+	renderer::{
+		DocumentSource, RenderError, RenderInfo, RenderNotif, fill_default, start_rendering
+	}
 };
 
 pub fn handle_renderer_msg(
@@ -96,7 +98,7 @@ pub fn start_rendering_loop(
 	let cell_width_px = size.width / size.columns;
 	std::thread::spawn(move || {
 		start_rendering(
-			&pathbuf,
+			DocumentSource::File(pathbuf),
 			to_main_tx,
 			from_main_rx,
 			cell_height_px,

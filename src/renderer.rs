@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, num::NonZeroUsize, path::Path, thread::sleep, time::Duration};
+use std::{collections::VecDeque, num::NonZeroUsize, path::PathBuf, thread::sleep, time::Duration};
 
 use flume::{Receiver, SendError, Sender, TryRecvError};
 use mupdf::{
@@ -11,6 +11,11 @@ use crate::{
 };
 
 const KITTY_MAX_W_OR_H: f32 = 10_000.0;
+
+pub enum DocumentSource {
+	Stdin(Box<[u8]>),
+	File(PathBuf)
+}
 
 #[derive(Debug)]
 pub enum RenderNotif {
@@ -25,9 +30,18 @@ pub enum RenderNotif {
 }
 
 #[derive(Debug)]
+pub enum Fatality {
+	Fatal,
+	NonFatal
+}
+
+#[derive(Debug)]
 pub enum RenderError {
 	Notify(notify::Error),
-	Doc(mupdf::error::Error),
+	Doc {
+		source: mupdf::error::Error,
+		fatality: Fatality
+	},
 	Converting(String)
 }
 
@@ -69,6 +83,13 @@ struct PrevRender {
 pub const MUPDF_BLACK: i32 = 0;
 pub const MUPDF_WHITE: i32 = i32::from_be_bytes([0, 0xff, 0xff, 0xff]);
 
+fn non_fatal_doc(source: mupdf::Error) -> Result<RenderInfo, RenderError> {
+	Err(RenderError::Doc {
+		source,
+		fatality: Fatality::NonFatal
+	})
+}
+
 #[inline]
 pub fn fill_default<T: Default>(vec: &mut Vec<T>, size: usize) {
 	vec.clear();
@@ -89,7 +110,7 @@ pub fn fill_default<T: Default>(vec: &mut Vec<T>, size: usize) {
 // probably be more performant if accessed by-value instead of through a reference. Probably.
 #[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub fn start_rendering(
-	path: &Path,
+	source: DocumentSource,
 	sender: Sender<Result<RenderInfo, RenderError>>,
 	receiver: Receiver<RenderNotif>,
 	col_h: u16,
@@ -117,37 +138,46 @@ pub fn start_rendering(
 	let path = path.to_string_lossy();
 
 	'reload: loop {
-		// Need to do this weird borrow thing so that we convert `Cow<'_, str>` -> `&str` on windows
-		// and keep unix a `&Path` -> `&Path` 'cause there are different requirements within mupdf
-		// about file paths per-platform
-		#[cfg_attr(unix, expect(clippy::borrow_deref_ref))]
-		let doc = match Document::open(&*path) {
-			Err(e) => {
-				// if there's an error, tell the main loop
-				sender.send(Err(RenderError::Doc(e)))?;
+		let doc = match source {
+			DocumentSource::Stdin(ref data) => match Document::from_bytes(data, "%PDF") {
+				Ok(d) => &*stored_doc.insert(d),
+				Err(source) =>
+					return sender.send(Err(RenderError::Doc {
+						source,
+						fatality: Fatality::Fatal
+					})),
+			},
+			// Need to do this weird borrow thing so that we convert `Cow<'_, str>` -> `&str` on windows
+			// and keep unix a `&Path` -> `&Path` 'cause there are different requirements within mupdf
+			// about file paths per-platform
+			DocumentSource::File(ref path) => match Document::open(&**path) {
+				Err(e) => {
+					// if there's an error, tell the main loop
+					sender.send(non_fatal_doc(e))?;
 
-				match stored_doc {
-					Some(ref d) => d,
-					None => {
-						// then wait for a reload notif (since what probably happened is that the file was
-						// temporarily removed to facilitate a save or something like that)
-						while let Ok(msg) = receiver.recv() {
-							// and once that comes, just try to reload again
-							if matches!(msg, RenderNotif::Reload) {
-								continue 'reload;
+					match stored_doc {
+						Some(ref d) => d,
+						None => {
+							// then wait for a reload notif (since what probably happened is that the file was
+							// temporarily removed to facilitate a save or something like that)
+							while let Ok(msg) = receiver.recv() {
+								// and once that comes, just try to reload again
+								if matches!(msg, RenderNotif::Reload) {
+									continue 'reload;
+								}
 							}
+							// if that while let Ok ever fails and we exit out of that loop, the main thread is
+							// done, so we're fine to just return
+							return Ok(());
 						}
-						// if that while let Ok ever fails and we exit out of that loop, the main thread is
-						// done, so we're fine to just return
-						return Ok(());
 					}
 				}
-			}
-			Ok(d) => {
-				if stored_doc.is_some() {
-					sender.send(Ok(RenderInfo::Reloaded))?;
+				Ok(d) => {
+					if stored_doc.is_some() {
+						sender.send(Ok(RenderInfo::Reloaded))?;
+					}
+					&*stored_doc.insert(d)
 				}
-				&*stored_doc.insert(d)
 			}
 		};
 
@@ -160,7 +190,7 @@ pub fn start_rendering(
 				}
 			},
 			Err(e) => {
-				sender.send(Err(RenderError::Doc(e)))?;
+				sender.send(non_fatal_doc(e))?;
 				// just basic backoff i think
 				sleep(Duration::from_secs(1));
 				continue 'reload;
@@ -315,7 +345,7 @@ pub fn start_rendering(
 				// to be safe
 				let page = match doc.load_page(page_num as i32) {
 					Err(e) => {
-						sender.send(Err(RenderError::Doc(e)))?;
+						sender.send(non_fatal_doc(e))?;
 						continue;
 					}
 					Ok(p) => p
@@ -341,7 +371,7 @@ pub fn start_rendering(
 						let cap = (w * h * u32::from(ctx.pixmap.n())) as usize + 16;
 						let mut pixels = Vec::with_capacity(cap);
 						if let Err(e) = ctx.pixmap.write_to(&mut pixels, mupdf::ImageFormat::PNM) {
-							sender.send(Err(RenderError::Doc(e)))?;
+							sender.send(non_fatal_doc(e))?;
 							continue;
 						}
 
@@ -361,7 +391,7 @@ pub fn start_rendering(
 						})))?;
 					}
 					// And if we got an error, then obviously we need to propagate that
-					Err(e) => sender.send(Err(RenderError::Doc(e)))?
+					Err(e) => sender.send(non_fatal_doc(e))?
 				}
 
 				// check if we've been told to change the area that we're rendering to,

@@ -29,7 +29,7 @@ use kittage::{
 	delete::{ClearOrDelete, DeleteConfig, WhichToDelete},
 	error::{TerminalError, TransmitError}
 };
-use notify::{Event, EventKind, RecursiveMode, Watcher as _};
+use notify::{Event, EventKind, INotifyWatcher, RecursiveMode, Watcher as _};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_image::{
 	FontSize,
@@ -41,7 +41,9 @@ use tdf::{
 	kitty::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
-	renderer::{self, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif},
+	renderer::{
+		self, DocumentSource, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif
+	},
 	tui::{BottomMessage, InputAction, MessageSetting, Tui}
 };
 
@@ -121,7 +123,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		/// Print the version and exit
 		optional --version
 		/// PDF file to read
-		optional file: PathBuf
+		optional file: String
 	};
 
 	if flags.version {
@@ -135,9 +137,26 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		));
 	};
 
-	let path = file
-		.canonicalize()
-		.map_err(|e| WrappedErr(format!("Cannot canonicalize provided file: {e}").into()))?;
+	let doc_source = match &*file {
+		"-" => {
+			let mut stdin_data = Vec::new();
+			std::io::stdin().read_to_end(&mut stdin_data).map_err(|e| {
+				WrappedErr(
+					format!("Couldn't read data from stdin (as requested with `-` flag): {e}")
+						.into()
+				)
+			})?;
+
+			if stdin_data.is_empty() {
+				return Err(WrappedErr("No data was provided to stdin; are you sure you passed in pdf data for tdf to ingest?".into()));
+			}
+
+			DocumentSource::Stdin(stdin_data.into())
+		}
+		_ => DocumentSource::File(PathBuf::from(&file).canonicalize().map_err(|e| {
+			WrappedErr(format!("Cannot canonicalize provided file ('{file}'): {e}").into())
+		})?)
+	};
 
 	if flags.terminal_colors && (flags.black_color.is_some() || flags.white_color.is_some()) {
 		return Err(WrappedErr(
@@ -205,32 +224,39 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	let (render_tx, tui_rx) = flume::unbounded();
 	let watch_to_tui_tx = render_tx.clone();
 
-	let mut watcher = notify::recommended_watcher(on_notify_ev(
-		watch_to_tui_tx,
-		watch_to_render_tx,
-		path.file_name()
-			.ok_or_else(|| WrappedErr("Path does not have a last component??".into()))?
-			.to_owned(),
-		flags
-			.reload_delay
-			.map_or(DEFAULT_DEBOUNCE_DELAY, Duration::from_millis)
-	))
-	.map_err(|e| WrappedErr(format!("Couldn't start watching the provided file: {e}").into()))?;
+	// We want to declare this outside of the `if` b/c it has a drop impl that's probably
+	// load-bearing
+	let mut watcher: INotifyWatcher;
+	if let DocumentSource::File(ref path) = doc_source {
+		watcher = notify::recommended_watcher(on_notify_ev(
+			watch_to_tui_tx,
+			watch_to_render_tx,
+			path.file_name()
+				.ok_or_else(|| WrappedErr("Path does not have a last component??".into()))?
+				.to_owned(),
+			flags
+				.reload_delay
+				.map_or(DEFAULT_DEBOUNCE_DELAY, Duration::from_millis)
+		))
+		.map_err(|e| {
+			WrappedErr(format!("Couldn't start watching the provided file: {e}").into())
+		})?;
 
-	// So we have to watch the parent directory of the file that we are interested in because the
-	// `notify` library works on inodes, and if the file is deleted, that inode is gone as well,
-	// and then the notify library just gives up on trying to watch for the file reappearing. Imo
-	// they should start watching the parent directory if the file is deleted, and then wait for it
-	// to reappear and then begin watching it again, but whatever. It seems they've made their
-	// opinion on this clear
-	// (https://github.com/notify-rs/notify/issues/113#issuecomment-281836995) so whatever, guess
-	// we have to do this annoying workaround.
-	watcher
-		.watch(
-			path.parent().expect("The root directory is not a PDF"),
-			RecursiveMode::NonRecursive
-		)
-		.map_err(|e| WrappedErr(format!("Can't watch the provided file: {e}").into()))?;
+		// So we have to watch the parent directory of the file that we are interested in because the
+		// `notify` library works on inodes, and if the file is deleted, that inode is gone as well,
+		// and then the notify library just gives up on trying to watch for the file reappearing. Imo
+		// they should start watching the parent directory if the file is deleted, and then wait for it
+		// to reappear and then begin watching it again, but whatever. It seems they've made their
+		// opinion on this clear
+		// (https://github.com/notify-rs/notify/issues/113#issuecomment-281836995) so whatever, guess
+		// we have to do this annoying workaround.
+		watcher
+			.watch(
+				path.parent().expect("The root directory is not a PDF"),
+				RecursiveMode::NonRecursive
+			)
+			.map_err(|e| WrappedErr(format!("Can't watch the provided file: {e}").into()))?;
+	}
 
 	let mut window_size = window_size().map_err(|e| {
 		WrappedErr(format!("Can't get your current terminal window size: {e}").into())
@@ -290,10 +316,17 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		.and_then(NonZeroUsize::new)
 		.map_or(PrerenderLimit::All, PrerenderLimit::Limited);
 
-	let file_path = path.clone();
+	let displayed_name = match doc_source {
+		DocumentSource::File(ref path) => path.file_name().map_or_else(
+			|| "Unknown file".into(),
+			|n| n.to_string_lossy().to_string()
+		),
+		DocumentSource::Stdin(_) => "stdin".into()
+	};
+
 	std::thread::spawn(move || {
 		renderer::start_rendering(
-			&file_path,
+			doc_source,
 			render_tx,
 			render_rx,
 			cell_height_px,
@@ -319,11 +352,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		to_main, from_main, picker, 20, shms_work
 	));
 
-	let file_name = path.file_name().map_or_else(
-		|| "Unknown file".into(),
-		|n| n.to_string_lossy().to_string()
-	);
-	let tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
+	let tui = Tui::new(displayed_name, flags.max_wide, flags.r_to_l, is_kitty);
 
 	let backend = CrosstermBackend::new(std::io::stdout());
 	let mut term = Terminal::new(backend).map_err(|e| {
@@ -449,7 +478,8 @@ async fn enter_redraw_loop(
 						RenderInfo::SearchResults { page_num, num_results } =>
 							tui.got_num_results_on_page(page_num, num_results),
 					},
-					Err(e) => tui.show_error(e),
+					// We want to bubble this up since any errors returned from this are fatal
+					Err(e) => tui.show_error(e)?,
 				}
 			}
 			Some(img_res) = from_converter.next() => {
@@ -460,7 +490,7 @@ async fn enter_redraw_loop(
 							needs_redraw = true;
 						}
 					},
-					Err(e) => tui.show_error(e),
+					Err(e) => tui.show_error(e)?,
 				}
 			},
 		};

@@ -3,7 +3,6 @@ use core::{
 	num::{NonZeroU32, NonZeroUsize}
 };
 use std::{
-	borrow::Cow,
 	ffi::OsString,
 	io::{BufReader, IsTerminal as _, Read as _, Stdout, Write as _, stdout},
 	mem,
@@ -36,31 +35,15 @@ use ratatui_image::{
 	picker::{Picker, ProtocolType}
 };
 use tdf::{
-	PrerenderLimit,
+	PrerenderLimit, WrappedErr,
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
+	history::DocumentHistory,
 	kitty::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
 	renderer::{self, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif},
 	tui::{BottomMessage, InputAction, MessageSetting, Tui}
 };
-
-// Dummy struct for easy errors in main
-struct WrappedErr(Cow<'static, str>);
-
-impl std::fmt::Display for WrappedErr {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(f, "{}", self.0)
-	}
-}
-
-impl std::fmt::Debug for WrappedErr {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		std::fmt::Display::fmt(self, f)
-	}
-}
-
-impl std::error::Error for WrappedErr {}
 
 fn reset_term() {
 	_ = disable_raw_mode();
@@ -323,7 +306,22 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		|| "Unknown file".into(),
 		|n| n.to_string_lossy().to_string()
 	);
-	let tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
+	let mut tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
+	let document_history = match DocumentHistory::load() {
+		Ok(history) => Some(history),
+		Err(e) => {
+			tui.set_msg(MessageSetting::Some(BottomMessage::Error(format!(
+				"Couldn't initialize document history: {e}"
+			))));
+			None
+		}
+	};
+	let restored_page = document_history.as_ref().and_then(|history| {
+		history
+			.last_pages_opened
+			.get(&path.to_string_lossy().to_string())
+			.copied()
+	});
 
 	let backend = CrosstermBackend::new(std::io::stdout());
 	let mut term = Terminal::new(backend).map_err(|e| {
@@ -364,7 +362,21 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	let tui_rx = tui_rx.into_stream();
 	let from_converter = from_converter.into_stream();
 
-	enter_redraw_loop(
+	if let Some(page) = restored_page {
+		tui.set_page(page);
+		to_renderer
+			.send(RenderNotif::JumpToPage(page))
+			.map_err(|e| {
+				WrappedErr(format!("Couldn't tell renderer to jump to restored page: {e}").into())
+			})?;
+		to_converter
+			.send(ConverterMsg::GoToPage(page))
+			.map_err(|e| {
+				WrappedErr(format!("Couldn't tell converter to jump to restored page: {e}").into())
+			})?;
+	}
+
+	let last_page = enter_redraw_loop(
 		ev_stream,
 		to_renderer,
 		tui_rx,
@@ -387,6 +399,17 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	})?;
 
 	drop(maybe_logger);
+
+	if let Some(mut document_history) = document_history {
+		document_history
+			.last_pages_opened
+			.insert(path.to_string_lossy().to_string(), last_page);
+
+		document_history
+			.save()
+			.map_err(|e| WrappedErr(format!("Failed to save last opened page: {e}").into()))?;
+	}
+
 	Ok(())
 }
 
@@ -403,7 +426,7 @@ async fn enter_redraw_loop(
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
 	font_size: FontSize
-) -> Result<(), Box<dyn Error>> {
+) -> Result<usize, Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
 
 	loop {
@@ -419,7 +442,7 @@ async fn enter_redraw_loop(
 					None => needs_redraw = false,
 					Some(action) => match action {
 						InputAction::Redraw => (),
-						InputAction::QuitApp => return Ok(()),
+						InputAction::QuitApp => return Ok(tui.page),
 						InputAction::JumpingToPage(page) => {
 							to_renderer.send(RenderNotif::JumpToPage(page))?;
 							to_converter.send(ConverterMsg::GoToPage(page))?;

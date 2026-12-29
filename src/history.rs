@@ -6,7 +6,7 @@ use std::{
 };
 
 use bitcode::{Decode, Encode};
-use dirs::config_dir;
+use dirs::cache_dir;
 
 use crate::WrappedErr;
 
@@ -58,8 +58,8 @@ impl DocumentHistory {
 	}
 
 	fn history_path() -> Result<PathBuf, WrappedErr> {
-		config_dir()
-			.map(|p| p.join("tdf.history.bin"))
+		cache_dir()
+			.map(|p| p.join("tdf").join("cache.bin"))
 			.ok_or_else(|| WrappedErr("Could not determine history directory".into()))
 	}
 }
@@ -104,7 +104,7 @@ mod tests {
 	#[test]
 	fn history_save_and_load_with_temp_dir() {
 		let temp_dir = tempdir().unwrap();
-		let history_path = temp_dir.path().join("tdf.history.bin");
+		let history_path = temp_dir.path().join("tdf").join("cache.bin");
 
 		let mut history = DocumentHistory::default();
 		history
@@ -123,7 +123,7 @@ mod tests {
 	#[test]
 	fn load_missing_file_returns_default() {
 		let temp_dir = tempdir().unwrap();
-		let history_path = temp_dir.path().join("nonexistent.history.bin");
+		let history_path = temp_dir.path().join("tdf").join("cache.bin");
 
 		let loaded_history = DocumentHistory::load_from_path(&history_path).unwrap();
 		assert!(loaded_history.last_pages_opened.is_empty());
@@ -132,7 +132,7 @@ mod tests {
 	#[test]
 	fn load_with_invalid_binary() {
 		let temp_dir = tempdir().unwrap();
-		let history_path = temp_dir.path().join("tdf.history.bin");
+		let history_path = temp_dir.path().join("cache.bin");
 
 		fs::write(&history_path, b"invalid binary data").unwrap();
 
@@ -146,7 +146,7 @@ mod tests {
 	#[test]
 	fn history_with_empty_file() {
 		let temp_dir = tempdir().unwrap();
-		let history_path = temp_dir.path().join("tdf.history.bin");
+		let history_path = temp_dir.path().join("cache.bin");
 
 		fs::write(&history_path, b"").unwrap();
 

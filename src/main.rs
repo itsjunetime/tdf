@@ -307,14 +307,21 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		|n| n.to_string_lossy().to_string()
 	);
 	let mut tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
-	let mut document_history = DocumentHistory::load().unwrap_or_else(|e| {
-		WrappedErr(format!("Couldn't initialize document history: {e}").into());
-		DocumentHistory::default()
+	let document_history = match DocumentHistory::load() {
+		Ok(history) => Some(history),
+		Err(e) => {
+			tui.set_msg(MessageSetting::Some(BottomMessage::Error(format!(
+				"Couldn't initialize document history: {e}"
+			))));
+			None
+		}
+	};
+	let restored_page = document_history.as_ref().and_then(|history| {
+		history
+			.last_pages_opened
+			.get(&path.to_string_lossy().to_string())
+			.copied()
 	});
-	let restored_page = document_history
-		.last_pages_opened
-		.get(&path.to_string_lossy().to_string())
-		.copied();
 
 	let backend = CrosstermBackend::new(std::io::stdout());
 	let mut term = Terminal::new(backend).map_err(|e| {
@@ -369,14 +376,14 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			})?;
 	}
 
-	enter_redraw_loop(
+	let last_page = enter_redraw_loop(
 		ev_stream,
 		to_renderer,
 		tui_rx,
 		to_converter,
 		from_converter,
 		fullscreen,
-		&mut tui,
+		tui,
 		&mut term,
 		main_area,
 		font_size
@@ -393,12 +400,14 @@ async fn inner_main() -> Result<(), WrappedErr> {
 
 	drop(maybe_logger);
 
-	document_history
-		.last_pages_opened
-		.insert(path.to_string_lossy().to_string(), tui.page);
+	if let Some(mut document_history) = document_history {
+		document_history
+			.last_pages_opened
+			.insert(path.to_string_lossy().to_string(), last_page);
 
-	if let Err(e) = document_history.save() {
-		WrappedErr(format!("Failed to save last opened page: {e}").into());
+		document_history
+			.save()
+			.map_err(|e| WrappedErr(format!("Failed to save last opened page: {e}").into()))?;
 	}
 
 	Ok(())
@@ -413,11 +422,11 @@ async fn enter_redraw_loop(
 	to_converter: Sender<ConverterMsg>,
 	mut from_converter: RecvStream<'_, Result<ConvertedPage, RenderError>>,
 	mut fullscreen: bool,
-	tui: &mut Tui,
+	mut tui: Tui,
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
 	font_size: FontSize
-) -> Result<(), Box<dyn Error>> {
+) -> Result<usize, Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
 
 	loop {
@@ -433,7 +442,7 @@ async fn enter_redraw_loop(
 					None => needs_redraw = false,
 					Some(action) => match action {
 						InputAction::Redraw => (),
-						InputAction::QuitApp => return Ok(()),
+						InputAction::QuitApp => return Ok(tui.page),
 						InputAction::JumpingToPage(page) => {
 							to_renderer.send(RenderNotif::JumpToPage(page))?;
 							to_converter.send(ConverterMsg::GoToPage(page))?;
